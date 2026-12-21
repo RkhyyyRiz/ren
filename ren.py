@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ren.py — CLI OSINT toolkit v2.9.0
+ren.py — CLI OSINT toolkit v2.9.1
 """
 
 import argparse
@@ -31,7 +31,7 @@ except ImportError:
     raise SystemExit(1)
 
 console = Console()
-VERSION = "2.9.0"
+VERSION = "2.9.1"
 AUTHOR = "ren"
 OUTPUT_ROOT = Path("output")
 ASCII_ART = r"""
@@ -1977,14 +1977,24 @@ def cmd_combo(args):
     elif kind == "network":
         console.print("[bold cyan]═══ COMBO: NETWORK FULL ═══[/bold cyan]")
         if not target:
-            die("Target IP tidak boleh kosong.", feature="combo", target="network")
+            die("Target IP/subnet tidak boleh kosong.", feature="combo", target="network")
+        subnet_arg = target
+        is_subnet = "/" in target
+        if not is_subnet:
+            try:
+                ipaddress.ip_address(target)
+                subnet_arg = f"{target}/24"
+            except ValueError:
+                console.print(f"[yellow]Target bukan IPv4 valid: {target}[/yellow]")
+                return
         try:
-            net = ipaddress.ip_network(f"{target}/24", strict=False)
+            net = ipaddress.ip_network(subnet_arg, strict=False)
             if net.version == 4:
                 _run_subparser("scan", ["--subnet", str(net), "--authorized", "--resolve"])
-        except ValueError:
-            console.print(f"[yellow]Target bukan IPv4 valid: {target}[/yellow]")
-        _run_subparser("ports", [target])
+        except ValueError as exc:
+            console.print(f"[yellow]Subnet tidak valid: {exc}[/yellow]")
+        if not is_subnet:
+            _run_subparser("ports", [target])
 
     else:
         die("Combo tidak dikenal. Pilih: domain | ip | phone | email | user | media | network",
@@ -2142,7 +2152,7 @@ MENU_ITEMS = [
     ("C4", "combo:email",   "FULL email: email+holehe+hibp"),
     ("C5", "combo:user",    "FULL user: userrecon+social scrape"),
     ("C6", "combo:media",   "FULL media: exif+gps+analyze"),
-    ("C7", "combo:network", "FULL LAN: scan+ports gateway"),
+    ("C7", "combo:network", "FULL LAN: scan+ports target"),
     ("1",  "trace",     "Auto-detect target (email/username/domain/ip/phone)"),
     ("2",  "exif",      "Baca metadata file / folder"),
     ("3",  "gps",       "Ekstrak koordinat GPS dari EXIF + link maps"),
