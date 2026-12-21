@@ -1,21 +1,6 @@
 #!/usr/bin/env python3
 """
-ren.py — CLI OSINT toolkit v2.8.0
-Fitur:
-  - Menu interaktif kalau dipanggil tanpa argumen (termasuk combo C1-C7)
-  - Setiap fitur auto-save output ke output/<fitur>/ (termasuk error)
-  - Panduan lengkap tiap fitur di menu
-  - Fallback subdomain: crt.sh → crt.name → Cert Spotter
-  - Error selalu disimpan ke output/errors/
-  - Auto-load .env (UNWIRED_TOKEN, VT_API_KEY, HIBP_API_KEY)
-  - GPS parser DMS + decimal + Composite:GPSPosition
-  - Phone lookup multi-sumber + normalize 08 -> +62
-  - Social Instagram: URL + scrape publik + optional Apify
-  - Email footprint: Gravatar, Keybase, GitHub, HIBP
-  - Fitur: userrecon, holehe, phoneinfoga, whois, dns, ssl, crtsh,
-    ipinfo, geo-batch, ports, tempmail, hibp
-  - Combo pipeline: C1 domain, C2 ip, C3 phone, C4 email,
-    C5 user, C6 media, C7 network
+ren.py — CLI OSINT toolkit v2.9.0
 """
 
 import argparse
@@ -46,7 +31,7 @@ except ImportError:
     raise SystemExit(1)
 
 console = Console()
-VERSION = "2.8.0"
+VERSION = "2.9.0"
 AUTHOR = "ren"
 OUTPUT_ROOT = Path("output")
 ASCII_ART = r"""
@@ -686,14 +671,23 @@ def get_default_route():
         if line.startswith("default"):
             gw = re.search(r"\bvia\s+(\S+)", line)
             dev = re.search(r"\bdev\s+(\S+)", line)
-            gateway = gw.group(1) if gw else None
+            cand = gw.group(1) if gw else None
+            if cand and cand.startswith("169.254."):
+                continue
+            gateway = cand
             interface = dev.group(1) if dev else None
-            break
+            if gateway:
+                break
     return gateway, interface
 
 
 def guess_subnet(ip):
-    return str(ipaddress.ip_interface(f"{ip}/24").network)
+    try:
+        if ipaddress.ip_address(ip).version != 4:
+            return None
+        return str(ipaddress.ip_interface(f"{ip}/24").network)
+    except ValueError:
+        return None
 
 
 def arp_table():
@@ -703,7 +697,10 @@ def arp_table():
         for line in output.splitlines():
             parts = line.split()
             if len(parts) >= 3 and "lladdr" in parts:
-                entries[parts[0]] = parts[parts.index("lladdr") + 1]
+                ip = parts[0]
+                if ip.count(".") != 3:
+                    continue
+                entries[ip] = parts[parts.index("lladdr") + 1]
     except (FileNotFoundError, subprocess.TimeoutExpired):
         pass
     if not entries:
@@ -713,6 +710,8 @@ def arp_table():
                 for line in f:
                     parts = line.split()
                     if len(parts) >= 4 and parts[3] != "00:00:00:00:00:00":
+                        if parts[0].count(".") != 3:
+                            continue
                         entries[parts[0]] = parts[3]
         except Exception:
             pass
@@ -765,7 +764,10 @@ def cmd_scan(args):
                 feature="scan", target=subnet)
         console.print(f"[cyan]Inventaris jaringan {network}...[/cyan]")
         ping_sweep(str(network))
-        for ip, mac in sorted(arp_table().items(), key=lambda item: ipaddress.ip_address(item[0])):
+        for ip, mac in sorted(
+            [kv for kv in arp_table().items() if kv[0].count(".") == 3],
+            key=lambda item: tuple(int(x) for x in item[0].split(".") if x.isdigit())
+        ):
             hostname = "-"
             if args.resolve:
                 try:
@@ -1974,10 +1976,15 @@ def cmd_combo(args):
 
     elif kind == "network":
         console.print("[bold cyan]═══ COMBO: NETWORK FULL ═══[/bold cyan]")
-        _run_subparser("scan", ["--authorized", "--resolve"])
-        gateway, _ = get_default_route()
-        if gateway:
-            _run_subparser("ports", [gateway])
+        if not target:
+            die("Target IP tidak boleh kosong.", feature="combo", target="network")
+        try:
+            net = ipaddress.ip_network(f"{target}/24", strict=False)
+            if net.version == 4:
+                _run_subparser("scan", ["--subnet", str(net), "--authorized", "--resolve"])
+        except ValueError:
+            console.print(f"[yellow]Target bukan IPv4 valid: {target}[/yellow]")
+        _run_subparser("ports", [target])
 
     else:
         die("Combo tidak dikenal. Pilih: domain | ip | phone | email | user | media | network",
@@ -2180,19 +2187,18 @@ GUIDES = {
                        "email: email + holehe + hibp",
                        "user: userrecon + social scrape",
                        "media: exif + gps + analyze",
-                       "network: scan LAN + ports gateway"]},
+                       "network: scan LAN + ports target"]},
     "trace": {"desc": "Auto-detect tipe target lalu kumpulkan info publik.",
               "usage": "trace <target> [--type username|email|domain|ip|phone] [--limit 20] [--json]",
               "example": "trace +628123456789",
-              "more": ["Email → domain IP, Gravatar, HIBP (kalau HIBP_API_KEY diset).",
+              "more": ["Email → domain IP, Gravatar, HIBP.",
                        "Username → GitHub + WhatsMyName.", "Domain → DNS, IP, WHOIS, MX.",
                        "IP → ipinfo.io + reverse DNS.", "Phone → telguarder + kredibel + aduannomor.",
                        "Output: output/trace/."]},
     "exif": {"desc": "Baca metadata file (image / folder) via exiftool.",
              "usage": "exif <path> [--all] [--raw] [--csv out.csv] [--json]",
              "example": "exif foto.jpg",
-             "more": ["Butuh exiftool: sudo apt-get install libimage-exiftool-perl.",
-                      "Default nampilin field prioritas.", "--all untuk semua tag.",
+             "more": ["Butuh exiftool.", "Default nampilin field prioritas.", "--all untuk semua tag.",
                       "Output: output/exif/."]},
     "gps": {"desc": "Ekstrak koordinat GPS dari EXIF + link Google Maps.",
             "usage": "gps <path> [--json]", "example": "gps foto.jpg",
@@ -2203,8 +2209,7 @@ GUIDES = {
     "cell": {"desc": "Geolocate via cell tower (Unwired Labs).",
              "usage": "cell --mcc N --mnc N --lac N --cid N [--radio gsm|umts|lte] [--address] [--token TOKEN]",
              "example": "cell --mcc 510 --mnc 10 --lac 1234 --cid 56789",
-             "more": ["Butuh UNWIRED_TOKEN atau --token.", "Daftar gratis: https://unwiredlabs.com.",
-                      "Output: output/cell/."]},
+             "more": ["Butuh UNWIRED_TOKEN atau --token.", "Output: output/cell/."]},
     "wifi": {"desc": "Geolocate via WiFi BSSID (Unwired Labs).",
              "usage": "wifi --bssid AA:BB:CC:DD:EE:FF [--signal -50] [--address] [--token TOKEN]",
              "example": "wifi --bssid 00:1A:2B:3C:4D:5E",
@@ -2226,54 +2231,42 @@ GUIDES = {
     "scan": {"desc": "Inventaris perangkat di LAN milik/yang diizinkan.",
              "usage": "scan [--subnet 192.168.1.0/24] [--resolve] --authorized [--csv out.csv] [--json]",
              "example": "scan --authorized --resolve",
-             "more": ["Wajib --authorized.", "Fallback baca /proc/net/arp dan arp -n kalau ip neigh kosong.",
-                      "Output: output/scan/."]},
+             "more": ["Wajib --authorized.", "Output: output/scan/."]},
     "sniff": {"desc": "Capture metadata traffic (domain/SNI/DNS) — butuh root.",
               "usage": "sniff [-i eth0] --duration 30 --top 20 --authorized [--json]",
               "example": "sudo python ren.py sniff --authorized --duration 30",
-              "more": ["Butuh root/sudo dan tcpdump.", "Hanya metadata — payload terenkripsi tidak dibaca.",
-                       "Output: output/sniff/."]},
+              "more": ["Butuh root/sudo dan tcpdump.", "Output: output/sniff/."]},
     "analyze": {"desc": "Pipeline otomatis: exif + gps + geo + cell/wifi.",
                 "usage": "analyze <path> [--no-geo] [--address] [--token TOKEN] [--json]",
                 "example": "analyze sample_gps.jpg",
-                "more": ["Butuh exiftool.", "Kalau token ada dan BSSID/cell info ada di EXIF, ikut lookup.",
-                         "Output: output/analyze/."]},
+                "more": ["Butuh exiftool.", "Output: output/analyze/."]},
     "dork": {"desc": "Generate Google Dork URL terarah.",
              "usage": "dork <target> [--type domain|phone|email|username] [--json]",
              "example": "dork example.com",
-             "more": ["Hasil: daftar query + URL Google.", "Output: output/dork/."]},
+             "more": ["Output: output/dork/."]},
     "archive": {"desc": "Cek snapshot Wayback Machine.",
                 "usage": "archive <url> [--list] [--limit 20] [--json]",
                 "example": "archive https://example.com",
-                "more": ["Tanpa --list: snapshot terdekat.", "--list: daftar snapshot (max 100).",
-                         "Output: output/archive/."]},
+                "more": ["Output: output/archive/."]},
     "subdomain": {"desc": "Cari subdomain via CT logs (crt.sh → crt.name → Cert Spotter).",
                   "usage": "subdomain <domain> [--timeout 30] [--json]",
                   "example": "subdomain example.com",
-                  "more": ["crt.sh sering 502; fallback otomatis ke crt.name dan Cert Spotter.",
-                           "Output: output/subdomain/."]},
+                  "more": ["Output: output/subdomain/."]},
     "doc": {"desc": "Baca metadata dokumen PDF/DOCX/XLSX/PPTX via exiftool.",
             "usage": "doc <path> [--csv out.csv] [--json]", "example": "doc laporan.pdf",
-            "more": ["Butuh exiftool.", "Kalau path folder, cari semua dokumen cocok.",
-                     "Output: output/doc/."]},
+            "more": ["Output: output/doc/."]},
     "report": {"desc": "Kumpulin bukti dugaan penipuan + lookup publik → laporan .md.",
                "usage": "report <nomor> [--bank BCA] [--rekening 123] [--nominal 500000] [--kronologi '...'] [--output file.md] [--json]",
                "example": "report 082364763451 --bank BCA --rekening 123456789 --nominal 500000",
-               "more": ["Hasil: file Markdown siap dilampirkan.", "Cek cekrekening.id kalau bank+rekening diisi.",
-                        "Bukan bukti hukum — verifikasi ke kanal resmi.", "Output: output/report/."]},
+               "more": ["Output: output/report/."]},
     "social": {"desc": "Profil publik Instagram + scrape HTML + optional Apify.",
                "usage": "social --target username [--scrape] [--apify-token TOKEN] [--platform instagram] [--json]",
                "example": "social --target @aint.r3ean --scrape",
-               "more": ["Tanpa --scrape: cuma bentuk URL + note.",
-                        "--scrape: guest session HTML → bio, follower, external URL, email/phone publik kalau ada.",
-                        "--apify-token: opsional, hasil lebih lengkap (butuh token Apify).",
-                        "Output: output/social/."]},
+               "more": ["Output: output/social/."]},
     "email": {"desc": "Lookup email ke layanan publik + cek breach HIBP.",
                "usage": "email <alamat> [--hibp-key TOKEN] [--json]",
                "example": "email someone@example.com",
-               "more": ["Cek Gravatar, Keybase, GitHub public search.",
-                        "HIBP kalau HIBP_API_KEY diset di .env.",
-                        "Output: output/email/."]},
+               "more": ["Output: output/email/."]},
     "userrecon": {"desc": "Cek username di 100+ situs.", "usage": "userrecon <username> [--limit N] [--sites a,b] [--sherlock]", "example": "userrecon johndoe --limit 50", "more": ["Output: output/userrecon/."]},
     "holehe": {"desc": "Email footprint.", "usage": "holehe <email>", "example": "holehe someone@example.com", "more": ["Output: output/holehe/."]},
     "phoneinfoga": {"desc": "Phone footprint + dork.", "usage": "phoneinfoga <nomor>", "example": "phoneinfoga 082364763451", "more": ["Output: output/phoneinfoga/."]},
@@ -2307,69 +2300,63 @@ def show_guide(cmd_name):
 def interactive_menu():
     print_header()
     while True:
-        console.print("\n[bold cyan]═══ MENU UTAMA ═══[/bold cyan]")
-        table = Table(box=box.ROUNDED, show_header=True, header_style="bold magenta")
-        table.add_column("#", style="yellow", width=4)
-        table.add_column("Command", style="green", width=16)
-        table.add_column("Deskripsi", style="white")
+        print()
+        print("=== MENU UTAMA ===")
         for num, cmd, desc in MENU_ITEMS:
-            table.add_row(num, cmd, desc)
-        console.print(table)
-        console.print("[dim]Ketik angka menu, 'q' untuk keluar.[/dim]")
+            short = desc.split("(")[0].strip()
+            print(f"{num:>3} | {cmd:<16} | {short}")
+        print("Ketik angka menu, 'q' untuk keluar.")
+        print()
 
-        choice = console.input("\n[bold yellow]Pilih menu › [/bold yellow]").strip().lower()
-        if choice in ("0", "q", "exit", "quit"):
-            console.print("[cyan]Sampai jumpa. Jangan lupa subscribe Nol Modal Tech 😎[/cyan]")
+        choice = input("Pilih menu > ").strip().upper()
+        if choice in ("0", "Q", "EXIT", "QUIT"):
             return
 
-        item = next((x for x in MENU_ITEMS if x[0] == choice), None)
+        item = None
+        for x in MENU_ITEMS:
+            if x[0].upper() == choice:
+                item = x
+                break
         if not item:
-            console.print("[red]Pilihan tidak valid.[/red]")
+            print("[!] Pilihan tidak valid.")
             continue
 
         cmd_name = item[1]
 
         if cmd_name.startswith("combo:"):
             combo_kind = cmd_name.split(":", 1)[1]
-            show_guide("combo")
-            console.print(f"[yellow]Combo {combo_kind} butuh satu target.[/yellow]")
-            console.print("[dim]Ketik 'back' untuk kembali.[/dim]")
-            raw = console.input(f"[bold yellow]combo:{combo_kind} › [/bold yellow]").strip()
+            print()
+            print(f"Combo {combo_kind} - butuh satu target.")
+            raw = input(f"combo:{combo_kind} > ").strip()
             if raw.lower() == "back":
                 continue
-            target = raw.strip()
-            if not target:
-                console.print("[red]Target kosong.[/red]")
-                console.print("\n[dim]Enter untuk kembali ke menu...[/dim]")
-                console.input()
+            if not raw:
+                print("[!] Target kosong.")
                 continue
             try:
                 parser = build_parser()
-                args = parser.parse_args(["combo", combo_kind, target])
+                args = parser.parse_args(["combo", combo_kind, raw])
                 args.func(args)
             except SystemExit:
                 pass
             except Exception as exc:
-                console.print(f"[red]Error: {exc}[/red]")
-            console.print("\n[dim]Enter untuk kembali ke menu...[/dim]")
-            console.input()
+                print(f"[!] Error: {exc}")
+            print()
+            input("Tekan Enter...")
             continue
 
         show_guide(cmd_name)
-        console.print("[dim]Ketik 'back' untuk kembali, atau langsung argumennya.[/dim]")
-        raw = console.input(f"[bold yellow]{cmd_name} › [/bold yellow]").strip()
+        raw = input(f"{cmd_name} > ").strip()
         if raw.lower() == "back":
             continue
         if raw.lower() == "help":
             show_guide(cmd_name)
             continue
-
         try:
             sub_args = shlex.split(raw)
         except ValueError as exc:
-            console.print(f"[red]Argumen tidak valid: {exc}[/red]")
+            print(f"[!] Argumen tidak valid: {exc}")
             continue
-
         try:
             parser = build_parser()
             args = parser.parse_args([cmd_name] + sub_args)
@@ -2377,10 +2364,9 @@ def interactive_menu():
         except SystemExit:
             pass
         except Exception as exc:
-            console.print(f"[red]Error: {exc}[/red]")
-
-        console.print("\n[dim]Enter untuk kembali ke menu...[/dim]")
-        console.input()
+            print(f"[!] Error: {exc}")
+        print()
+        input("Tekan Enter...")
 
 
 def main():
@@ -2394,3 +2380,4 @@ def main():
 
 
 if __name__ == "__main__":
+    main()
